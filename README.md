@@ -125,7 +125,14 @@ Client to daemon:
 
 ```json
 { "cmd": "resources" }
+{ "cmd": "auth", "resource": "<resource name>" }
 ```
+
+The daemon reads every packet pending on the socket into one buffer and parses
+it as a single JSON document, so two commands sent back to back are both
+dropped with `trailing characters at line 1 column N` in its journal. The
+client keeps one command in flight and sends the next after the daemon's next
+packet, or after one second if no answer comes.
 
 ## License
 

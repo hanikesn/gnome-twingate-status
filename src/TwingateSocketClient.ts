@@ -10,6 +10,8 @@ const DEFAULT_READ_SIZE = 64 * 1024;
 // is never truncated by an off-by-a-few header count.
 const READ_SIZE_MARGIN = 4096;
 const DEFAULT_RECONNECT_DELAY_MS = 5000;
+// Fallback for a command the daemon never answers, so the queue cannot stall.
+const REPLY_TIMEOUT_MS = 1000;
 
 export type SocketClientOptions = {
     socketPath?: string;
@@ -30,6 +32,12 @@ export type SocketEventCallbacks = {
  * a `{"cmd":"resources","content-length":N}` header packet, which is used to
  * size the next read: a SEQPACKET read that is shorter than the packet silently
  * discards the rest.
+ *
+ * The daemon does not keep packet boundaries on its side: packets that arrive
+ * before it reads are concatenated and parsed as one JSON document, which fails
+ * with "trailing characters" and drops every command in it. So only one command
+ * is in flight at a time; the next goes out once the daemon has sent anything,
+ * since it only answers after parsing what it read.
  */
 export class TwingateSocketClient {
     private _connection: Gio.SocketConnection | null = null;
@@ -38,6 +46,9 @@ export class TwingateSocketClient {
     private _connecting = false;
     private _serviceActive = false;
     private _nextReadSize = DEFAULT_READ_SIZE;
+    private _sendQueue: string[] = [];
+    private _awaitingReply = false;
+    private _replyTimeoutId: number | null = null;
     private readonly _decoder = new TextDecoder('utf-8');
     private readonly _encoder = new TextEncoder();
     private readonly _socketPath: string;
@@ -74,20 +85,48 @@ export class TwingateSocketClient {
     }
 
     sendCommand(command: Twingate.Commands): boolean {
-        const stream = this._connection?.get_output_stream();
-        if (!stream) {
+        if (!this._connection) {
             this._logger.warn('Cannot send command: not connected');
             return false;
         }
+        this._sendQueue.push(JSON.stringify(command));
+        this._flushSendQueue();
+        return this.isConnected();
+    }
+
+    private _flushSendQueue(): void {
+        const stream = this._connection?.get_output_stream();
+        if (this._awaitingReply || !stream) return;
+        const text = this._sendQueue.shift();
+        if (text === undefined) return;
 
         try {
-            stream.write_bytes(this._encoder.encode(JSON.stringify(command)), null);
-            return true;
+            stream.write_bytes(this._encoder.encode(text), null);
         } catch (e) {
             this._logger.error('Failed to send command:', errorMessage(e));
             this._callbacks.onError?.('Failed to send command');
             this._handleConnectionLoss();
-            return false;
+            return;
+        }
+
+        this._awaitingReply = true;
+        this._replyTimeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, REPLY_TIMEOUT_MS, () => {
+            this._replyTimeoutId = null;
+            this._releaseSendQueue();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    private _releaseSendQueue(): void {
+        this._cancelReplyTimeout();
+        this._awaitingReply = false;
+        this._flushSendQueue();
+    }
+
+    private _cancelReplyTimeout(): void {
+        if (this._replyTimeoutId !== null) {
+            GLib.Source.remove(this._replyTimeoutId);
+            this._replyTimeoutId = null;
         }
     }
 
@@ -150,6 +189,9 @@ export class TwingateSocketClient {
                     this._logger.warn(`Packet filled the ${readSize} byte read buffer; it may have been truncated`);
                 }
 
+                // Released before handling, so commands sent in reaction to
+                // this packet queue behind each other instead of stalling.
+                this._releaseSendQueue();
                 this._handlePacket(this._decoder.decode(data));
                 this._readNext(connection, cancellable);
             });
@@ -176,6 +218,9 @@ export class TwingateSocketClient {
         this._cancellable?.cancel();
         this._cancellable = null;
         this._connecting = false;
+        this._sendQueue = [];
+        this._awaitingReply = false;
+        this._cancelReplyTimeout();
 
         const connection = this._connection;
         this._connection = null;

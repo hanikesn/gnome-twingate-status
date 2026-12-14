@@ -73,6 +73,41 @@ class FakeDaemon {
         );
     }
 
+    // twingated reads every packet that is pending by the time it gets to the
+    // socket into one buffer and parses that as a single JSON document.
+    receiveLikeTwingated(conn: Gio.SocketConnection): Promise<unknown> {
+        return withTimeout(
+            new Promise((resolve, reject) => {
+                conn.get_input_stream().read_bytes_async(65536, GLib.PRIORITY_DEFAULT, null, (stream, result) => {
+                    try {
+                        const chunks = [stream!.read_bytes_finish(result).toArray()];
+                        sleep(50).then(() => {
+                            try {
+                                for (;;) {
+                                    let bytes: Uint8Array;
+                                    try {
+                                        bytes = conn.get_socket().receive_bytes(65536, 0, null).toArray();
+                                    } catch {
+                                        break;
+                                    }
+                                    if (bytes.length === 0) break;
+                                    chunks.push(bytes);
+                                }
+                                const text = chunks.map((c) => new TextDecoder().decode(c)).join('');
+                                resolve(JSON.parse(text));
+                            } catch (e) {
+                                reject(e);
+                            }
+                        }, reject);
+                    } catch (e) {
+                        reject(e);
+                    }
+                });
+            }),
+            'receive',
+        );
+    }
+
     close(): void {
         this._listener.close();
         GLib.unlink(this.path);
@@ -211,6 +246,19 @@ async function main(): Promise<void> {
         const cmd = (await daemon.receive(conn1)) as { cmd: string; resource: string };
         assert(cmd.cmd === 'auth' && cmd.resource === 'Resource 7', 'auth command delivered');
         console.log('ok  auth command delivered');
+
+        // 3b. Commands sent back to back reach a daemon that concatenates
+        // pending packets one at a time, each after the daemon has answered.
+        daemon.send(conn1, { cmd: 'reauth', url: 'https://example.invalid/sign-in' });
+        await until('reauth', () => messages.length >= 4);
+        client.sendCommand({ cmd: 'resources' });
+        client.sendCommand({ cmd: 'auth', resource: 'Resource 8' });
+        const queued1 = (await daemon.receiveLikeTwingated(conn1)) as { cmd: string };
+        assert(queued1.cmd === 'resources', 'first back-to-back command arrives alone');
+        daemon.send(conn1, { cmd: 'resources', 'content-length': 2 });
+        const queued2 = (await daemon.receiveLikeTwingated(conn1)) as { cmd: string; resource: string };
+        assert(queued2.cmd === 'auth' && queued2.resource === 'Resource 8', 'second command follows the reply');
+        console.log('ok  back-to-back commands are not merged by the daemon');
 
         // 4. Daemon closes the socket: client reports it and reconnects.
         conn1.close(null);
